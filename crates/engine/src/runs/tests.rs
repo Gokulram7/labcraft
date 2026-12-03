@@ -1231,3 +1231,20 @@ fn the_first_line_of_a_trace_lists_the_files_and_the_manifest_of_a_library_found
     assert_eq!(second[1], first[1]);
     assert_eq!(second[2].1, "80a284507dbb35eff419dfb6f2a2b5b5a777ed3b04cb9ff218de82fb3c68ed15");
 }
+
+/// Issue #466: an unknown argument of a function with no input is placed at the declaration, as an empty span at its
+/// start (cli.md 6.1), in the lowered and in the refused path. By hand from `fn f() -> (z: f64) {` on line 3: `fn` is at
+/// 3:1, so the span is 3:1 to 3:1 and does not run to the closing `}`.
+#[test]
+fn an_unknown_argument_of_a_function_with_no_input_is_at_its_declaration() {
+    for (body, expected) in [("    z = 1.0\n", vec!["LC8102"]), ("", vec!["LC4002", "LC8102"])] {
+        let memory = project();
+        memory.put("/p/f.lcf", format!("labcraft 1\n\nfn f() -> (z: f64) {{\n{body}}}\n"));
+        let mut session = session(&memory);
+        let report = ok(&mut session, "run.start", json!({ "function": "f", "args": { "nope": 1 }, "trace": "none" }));
+        assert_eq!(codes(&report), expected, "{report}");
+        let unknown = report["check"]["diagnostics"].as_array().unwrap().iter().find(|diagnostic| diagnostic["code"] == "LC8102").unwrap();
+        assert_eq!(unknown["file"], "f.lcf", "{report}");
+        assert_eq!(unknown["span"], json!({ "start": { "line": 3, "column": 1 }, "end": { "line": 3, "column": 1 } }), "{report}");
+    }
+}

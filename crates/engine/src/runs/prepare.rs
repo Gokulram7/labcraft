@@ -719,7 +719,10 @@ pub(crate) fn prepare(session: &Session, given: &Given, id: &str) -> Result<Read
 
     // The inputs, in the order of the signature, each problem at the name of its input; an unknown one at the first.
     let names_of: Vec<&str> = top.inputs.iter().map(|port| names.resolve(port.name)).collect();
-    let signature = top.inputs.first().and_then(|port| span_of(port.origin));
+    let signature = match top.inputs.first() {
+        Some(port) => span_of(port.origin),
+        None => function_file.and_then(declaration_start),
+    };
     let known: std::collections::HashSet<&str> = names_of.iter().copied().collect();
     for arg in &arguments.list {
         let key = arg.name.as_str();
@@ -857,6 +860,17 @@ pub(crate) fn prepare(session: &Session, given: &Given, id: &str) -> Result<Read
 /// Why an input whose type holds an opaque type or a function reference has no argument (`LC8107`).
 const OPAQUE: &str = "its type holds an opaque type or a function reference, which an argument cannot give: a function that takes one is called by another function, which the run starts";
 
+/// Where the signature of a function with no input begins: an empty span at the start of its declaration, at `fn`
+/// (cli.md 6.1, issue #466). The whole span of the declaration would mark the body.
+fn declaration_start(file: &labcraft_check::CheckedFile) -> Option<Span> {
+    let id = match &file.file.decl {
+        Decl::Function(function) => function.id,
+        Decl::Extern(function) => function.id,
+        Decl::Type(_) => return None,
+    };
+    file.source_map.span(id).map(|span| Span { start: span.start, end: span.start })
+}
+
 /// The arguments judged against the signature that `check` found, for a run that is not lowered: each problem at the
 /// name of its input in the declaration (cli.md 6.1), or at the first input for an unknown name, as when the run is
 /// lowered.
@@ -882,7 +896,10 @@ fn judge_signature(
         Decl::Type(_) => &[][..],
     };
     let span_of = |id| file.source_map.span(id);
-    let signature = params.first().and_then(|param| span_of(param.id));
+    let signature = match params.first() {
+        Some(param) => span_of(param.id),
+        None => declaration_start(file),
+    };
     let definitions = definitions_of(checked);
     let converter = Converter { types: Types { table: &checked.types, definitions: &definitions, names, viewer: library.id }, max_nesting };
     let inputs: Vec<&str> = declared.params.iter().map(|param| names.resolve(param.name)).collect();
