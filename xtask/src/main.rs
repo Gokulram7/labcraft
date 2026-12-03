@@ -29,7 +29,8 @@ const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
-  ci        lint, test, bounds, wasm; stops at the first failure
+  ci        lint, test, bounds, wasm; stops at the first failure; --changed asks `.github/scripts/code-changed.sh`
+            whether the branch changes only prose, and then runs the lint of the documents alone
   setup     installs what ci needs and is missing (the WASM target, wasm-bindgen-test-runner), saying each command;
             checks Python and, on Windows, the path of the repository
   lint      fmt --check, layers, licences, libs, codes, commands, assets, clean-room, packaging, clippy -D warnings
@@ -70,8 +71,9 @@ const WASM_ENGINE_STACK: &str = "--stack-size=492";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1);
+    let flags: Vec<String> = std::env::args().skip(2).collect();
     let result = match command.as_deref() {
-        Some("ci") => ci(),
+        Some("ci") => ci(&flags),
         Some("lint") => lint(),
         Some("test") => test(),
         Some("layers") => check_layers(),
@@ -122,11 +124,160 @@ fn main() -> ExitCode {
 
 /// The whole gate. The workflow `checks` runs its parts in jobs of their own, side by side: `lint`, `test`, and `bounds`
 /// with `wasm`.
-fn ci() -> Result<(), String> {
+fn whole() -> Result<(), String> {
     lint()?;
     test()?;
     bounds()?;
     wasm()
+}
+
+/// `ci`, and with `--changed` the question of what the branch changes (issue 458): the workflow `checks` already skips
+/// the jobs that build and run code for a pull request that changes only prose (#145), and this does the same on the
+/// machine of the person who sends it.
+fn ci(flags: &[String]) -> Result<(), String> {
+    match flags {
+        [] => whole(),
+        [one] if one == "--changed" => changed(),
+        _ => Err(format!("ci takes nothing, or `--changed`, not `{}`\n\n{USAGE}", flags.join(" "))),
+    }
+}
+
+/// `ci --changed`: the files the branch changes, against `origin/main` and not committed, go to
+/// `.github/scripts/code-changed.sh checks`, which alone holds the rule of what is prose. Its `code=false` runs the parts
+/// of `lint` that read the documents and says what it skipped; `code=true`, no file, a script that fails, or no `bash`
+/// runs the whole gate (issue 458).
+fn changed() -> Result<(), String> {
+    let files = match changed_files() {
+        Ok(files) => files,
+        Err(why) => {
+            println!("ci --changed: {why}: the whole gate runs");
+            return whole();
+        }
+    };
+    if files.is_empty() {
+        println!("ci --changed: no file changed against origin/main, and none uncommitted: the whole gate runs");
+        return whole();
+    }
+    println!("ci --changed: {} file(s) changed against origin/main and uncommitted", files.len());
+    let script = root().join(".github/scripts/code-changed.sh");
+    match changes_code(&script, &files) {
+        Ok(false) => {
+            println!(
+                "ci --changed: the branch changes only prose, as `{}` says: fmt, layers, licences, libs, clippy, test, \
+                 bounds and wasm are skipped, and the workflow `checks` skips them too (#145)",
+                script.display()
+            );
+            lint_documents()
+        }
+        Ok(true) => {
+            println!("ci --changed: the branch changes code: the whole gate runs");
+            whole()
+        }
+        Err(why) => {
+            println!("ci --changed: {why}: the whole gate runs");
+            whole()
+        }
+    }
+}
+
+/// The parts of `lint` that read the documents, which a branch that changes only prose can still break (issue 458).
+fn lint_documents() -> Result<(), String> {
+    check_codes()?;
+    check_commands()?;
+    check_assets()?;
+    clean_room::check(&root())?;
+    packaging::check(&root())
+}
+
+/// The files the branch changes: those against `origin/main`, those not committed, and the new ones, each once.
+fn changed_files() -> Result<Vec<String>, String> {
+    let mut files: Vec<String> = Vec::new();
+    for args in [["diff", "--name-only", "origin/main...HEAD"], ["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]] {
+        let what = format!("git {}", args.join(" "));
+        let output = Command::new("git").args(args).current_dir(root()).output().map_err(|error| format!("{what}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("{what}: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        for file in String::from_utf8_lossy(&output.stdout).lines().map(str::trim).filter(|file| !file.is_empty()) {
+            if !files.iter().any(|known| known == file) {
+                files.push(file.to_owned());
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Why `changes_code` gave no answer. `NoBash` is the machine and not the branch: there is no `bash` to ask, so the
+/// whole gate runs. `Unusable` is the script itself: it failed, it said nothing, or it is not there, and the whole gate
+/// runs too, but a test that meets it fails instead of passing quietly.
+enum Why {
+    NoBash(String),
+    Unusable(String),
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::NoBash(why) | Why::Unusable(why) => formatter.write_str(why),
+        }
+    }
+}
+
+/// The `bash` that runs the script. On Windows it is the one of Git for Windows: `Command::new("bash")` looks in
+/// `System32` before `PATH`, where a machine with WSL has `bash.exe`, and that one gets `d:\…\code-changed.sh` with
+/// the backslashes stripped and does not see `CHANGED_FILES` or `GITHUB_OUTPUT` unless `WSLENV` lists them, so the
+/// script is never found and the whole gate always runs. `git --exec-path` names `…/Git/mingw64/libexec/git-core`, and
+/// `bin/bash.exe` is three levels above it. Everywhere else `bash` from `PATH` is the one.
+fn bash() -> Result<PathBuf, Why> {
+    if !cfg!(windows) {
+        return Ok(PathBuf::from("bash"));
+    }
+    let output = Command::new("git").arg("--exec-path").output().map_err(|error| Why::NoBash(format!("`git --exec-path`: {error}")))?;
+    if !output.status.success() {
+        return Err(Why::NoBash(format!("`git --exec-path`: {}", String::from_utf8_lossy(&output.stderr).trim())));
+    }
+    let exec = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let Some(bash) = bash_of_git(&exec) else {
+        return Err(Why::NoBash(format!("`git --exec-path` gave `{exec}`, which has no `bin` three levels above it")));
+    };
+    if !bash.is_file() {
+        return Err(Why::NoBash(format!("no `{}`, the `bash` of Git for Windows", bash.display())));
+    }
+    Ok(bash)
+}
+
+/// The `bash` of Git for Windows, from what `git --exec-path` says: `C:/Program Files/Git/mingw64/libexec/git-core`
+/// gives `C:/Program Files/Git/bin/bash.exe`, three levels above it.
+fn bash_of_git(exec_path: &str) -> Option<PathBuf> {
+    let git = Path::new(exec_path.trim()).ancestors().nth(3)?;
+    Some(git.join("bin").join("bash.exe"))
+}
+
+/// Whether `files` change code, as the workflow `checks` decides it: the rule is `script`, which is asked rather than
+/// copied. `Err` when there is no `bash`, when the script fails, or when it gives no answer: each of those means the
+/// whole gate (issue 458).
+fn changes_code(script: &Path, files: &[String]) -> Result<bool, Why> {
+    let bash = bash()?;
+    let answer = std::env::temp_dir().join(format!("labcraft-code-changed-{}.out", std::process::id()));
+    let status = Command::new(&bash)
+        .arg(script)
+        .arg("checks")
+        .current_dir(root())
+        .env("EVENT", "pull_request")
+        .env("CHANGED_FILES", files.join("\n"))
+        .env("GITHUB_OUTPUT", &answer)
+        .status()
+        .map_err(|error| Why::NoBash(format!("`{}` is needed for `{}`: {error}", bash.display(), script.display())))?;
+    let said = std::fs::read_to_string(&answer).unwrap_or_default();
+    let _ = std::fs::remove_file(&answer);
+    if !status.success() {
+        return Err(Why::Unusable(format!("`{}` failed ({status})", script.display())));
+    }
+    match said.lines().filter_map(|line| line.strip_prefix("code=")).next_back() {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(Why::Unusable(format!("`{}` gave no answer", script.display()))),
+    }
 }
 
 fn lint() -> Result<(), String> {
@@ -507,6 +658,74 @@ fn root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::passed_tests;
+
+    /// `ci --changed` asks `.github/scripts/code-changed.sh`, which alone holds the rule of what is prose, and reads its
+    /// answer: only prose runs the lint of the documents, and code runs the whole gate (issue 458).
+    #[test]
+    fn only_prose_is_the_answer_of_the_script_of_the_workflow() {
+        use super::{Why, changes_code, root};
+        let script = root().join(".github/scripts/code-changed.sh");
+        match changes_code(&script, &["docs/ide.md".to_owned()]) {
+            Ok(prose) => {
+                assert!(!prose, "a Markdown document that no Rust string names is prose");
+                let code = |file: &str| changes_code(&script, &[file.to_owned()]).map_err(|why| why.to_string());
+                assert_eq!(code("crates/ide/src/lib.rs"), Ok(true), "a Rust file is code");
+                assert_eq!(code("docs/visual-notation.md"), Ok(true), "a document a test reads is code");
+            }
+            // No `bash` is the machine, not the branch: the whole gate runs, and there is nothing to ask here.
+            Err(Why::NoBash(why)) => eprintln!("no `bash`: the whole gate runs, as the command says ({why})"),
+            Err(Why::Unusable(why)) => panic!("`{}` did not answer: {why}", script.display()),
+        }
+    }
+
+    /// A script that fails, one that gives no answer and one that is not there each mean the whole gate (issue 458).
+    #[test]
+    fn a_script_that_fails_or_says_nothing_means_the_whole_gate() {
+        use super::changes_code;
+        let dir = std::env::temp_dir().join(format!("xtask-code-changed-{}", std::process::id()));
+        let failing = dir.join("failing.sh");
+        let silent = dir.join("silent.sh");
+        if std::fs::create_dir_all(&dir).is_err()
+            || std::fs::write(&failing, "#!/usr/bin/env bash\necho 'code=false' >> \"$GITHUB_OUTPUT\"\nexit 3\n").is_err()
+            || std::fs::write(&silent, "#!/usr/bin/env bash\nexit 0\n").is_err()
+        {
+            return;
+        }
+        let files = ["docs/ide.md".to_owned()];
+        /// The script, and not the machine, is what the whole gate is for here: a missing `bash` would make this test
+        /// pass on a machine that cannot ask the script at all.
+        fn unusable(result: Result<bool, super::Why>, what: &str) {
+            match result {
+                Err(super::Why::Unusable(_)) => {}
+                Err(super::Why::NoBash(why)) => panic!("{what}: there is no `bash` here: {why}"),
+                Ok(answer) => panic!("{what}: the whole gate should run, not `{answer}`"),
+            }
+        }
+        unusable(changes_code(&failing, &files), "a script that fails");
+        unusable(changes_code(&silent, &files), "a script that says nothing");
+        unusable(changes_code(&dir.join("missing.sh"), &files), "a script that is not there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `bash` of Git for Windows is three levels above what `git --exec-path` names: `…/Git/mingw64/libexec/git-core`
+    /// gives `…/Git/bin/bash.exe` (the review of #505).
+    #[test]
+    fn the_bash_of_git_for_windows_is_three_levels_above_the_exec_path() {
+        use super::bash_of_git;
+        assert_eq!(bash_of_git("C:/Program Files/Git/mingw64/libexec/git-core"), Some(std::path::PathBuf::from("C:/Program Files/Git/bin/bash.exe")));
+        assert_eq!(bash_of_git("git-core"), None, "a path with no `bin` three levels above it");
+    }
+
+    /// `ci` takes nothing or `--changed`, and refuses the rest instead of ignoring it: `ci --changed extra` used to run
+    /// as if `extra` were not there (the review of #505).
+    #[test]
+    fn ci_refuses_an_argument_it_does_not_know() {
+        use super::ci;
+        let unknown = [vec!["--changed".to_owned(), "extra".to_owned()], vec!["--nope".to_owned()], vec!["extra".to_owned()]];
+        for flags in unknown {
+            assert!(ci(&flags).is_err(), "`ci {}` is refused", flags.join(" "));
+        }
+    }
 
     #[test]
     fn the_passed_tests_add_up_over_the_results() {
