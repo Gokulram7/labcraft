@@ -11,7 +11,7 @@
 use serde_json::{Value, json};
 
 use crate::console::Console;
-use crate::host::{Host, Reply};
+use crate::host::{Host, Reply, Texts};
 
 /// How often the window asks how the run goes.
 pub const EVERY: f64 = 0.25;
@@ -110,6 +110,19 @@ pub struct Running {
     record: bool,
     /// The lines the run wrote so far, as its last report gave them (io.md 5): empty when it starts.
     console: Console,
+    /// The run that ended, and the texts of its outputs, which the session gives at a later frame.
+    finishing: Option<Finishing>,
+}
+
+/// A run that ended, whose texts the session is still to give: the outcome is shown once they are there, so that the
+/// panel never shows a value in its JSON form for want of a frame (review of #493).
+struct Finishing {
+    /// The final report of the run (commands.md 7).
+    report: Value,
+    /// It ran (it was not refused).
+    ran: bool,
+    /// The text of each output, asked of the session.
+    texts: Texts,
 }
 
 /// What the window learns from the session at a frame.
@@ -154,6 +167,7 @@ impl Running {
             started: now,
             record,
             console: Console::default(),
+            finishing: None,
         }
     }
 
@@ -179,6 +193,22 @@ impl Running {
 
     /// Takes the answer of the session, and asks the next thing.
     pub fn follow(&mut self, host: &dyn Host, now: f64) -> Heard {
+        // A run that ended waits for the texts of its outputs, which the session gives at a later frame, as a command's
+        // result comes: the window never waits on its session (architecture 12.7).
+        if let Some(Finishing { report, ran, texts }) = self.finishing.take() {
+            return match texts.take() {
+                Some(texts) => Heard::Ended(Outcome {
+                    said: outcome(&report, &self.function, &texts),
+                    unrecorded: ran && !self.record,
+                    console: std::mem::take(&mut self.console),
+                }),
+                // Not yet: the run stays ended, waiting for the answer, and the window asks again next frame.
+                None => {
+                    self.finishing = Some(Finishing { report, ran, texts });
+                    Heard::Going
+                }
+            };
+        }
         if let Some(reply) = &self.asked {
             let Some(result) = reply.take() else { return Heard::Going };
             self.asked = None;
@@ -193,11 +223,15 @@ impl Running {
             let status = report.get("status").and_then(Value::as_str);
             if status != Some("running") {
                 let ran = status.is_some_and(|status| status != "refused");
-                return Heard::Ended(Outcome {
-                    said: outcome(&report, &self.function),
-                    unrecorded: ran && !self.record,
-                    console: std::mem::take(&mut self.console),
-                });
+                // The text of each output, which the session kept for the run (cli.md 6.7): the panel shows it as the
+                // command line does. A session that runs nothing gives none (the page of `labcraft-web`, D-22).
+                let run = self.run.as_deref().or_else(|| report.get("run").and_then(Value::as_str));
+                let texts = match run {
+                    Some(run) => host.output_texts(run),
+                    None => Texts::ready(Vec::new()),
+                };
+                self.finishing = Some(Finishing { report, ran, texts });
+                return Heard::Going;
             }
             match report.get("run").and_then(Value::as_str) {
                 Some(run) => self.run = Some(run.to_owned()),
@@ -218,8 +252,9 @@ impl Running {
     }
 }
 
-/// How a run of `function` ended, in a few words, from its report (commands.md 7).
-pub fn outcome(report: &Value, function: &str) -> String {
+/// How a run of `function` ended, in a few words, from its report (commands.md 7), and `texts`, the text of each of its
+/// outputs that the session kept (cli.md 6.7).
+pub fn outcome(report: &Value, function: &str, texts: &[Option<String>]) -> String {
     let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
     let took = report
         .get("clock")
@@ -255,13 +290,16 @@ pub fn outcome(report: &Value, function: &str) -> String {
         }
         other => format!("Ended: {other}"),
     };
-    // Its outputs, one a line, each cut to a line that the panel holds.
-    let outputs = report.get("outputs").and_then(Value::as_array).into_iter().flatten().map(|output| {
-        let value = output.get("value").map(|value| match value {
-            Value::String(text) => format!("{text:?}"),
-            other => other.to_string(),
-        });
-        let mut line = format!("{} = {}", text(output, "name"), value.unwrap_or_default());
+    // Its outputs, one a line, each in the text that the session kept for it, which is the one `labcraft-cli run`
+    // writes: the panel and the command line agree by construction (cli.md 6.7; review of #493). Where there is no text,
+    // a session that runs nothing (D-22), or the report cut the value whole, its JSON form, as the command line shows it.
+    let outputs = report.get("outputs").and_then(Value::as_array).into_iter().flatten().enumerate().map(|(index, output)| {
+        let value = output.get("value").cloned().unwrap_or_default();
+        let shown = match texts.get(index).cloned().flatten() {
+            Some(text) if value.get("$cut").is_none() => text,
+            _ => value.to_string(),
+        };
+        let mut line = format!("{} = {}", text(output, "name"), shown);
         if line.chars().count() > 120 {
             line = line.chars().take(119).collect::<String>() + "…";
         }
@@ -284,11 +322,20 @@ mod tests {
     struct Scripted {
         answers: RefCell<Vec<Result<Value, CommandError>>>,
         asked: RefCell<Vec<(String, Value)>>,
+        /// The texts it gives for the outputs of a run, as the engine writes them (cli.md 6.7).
+        texts: Vec<Option<String>>,
+        /// The runs whose texts it was asked for.
+        asked_texts: RefCell<Vec<String>>,
     }
 
     impl Scripted {
         fn new(answers: Vec<Result<Value, CommandError>>) -> Scripted {
-            Scripted { answers: RefCell::new(answers), asked: RefCell::new(Vec::new()) }
+            Scripted { answers: RefCell::new(answers), asked: RefCell::new(Vec::new()), texts: Vec::new(), asked_texts: RefCell::new(Vec::new()) }
+        }
+
+        /// A session whose runs kept these texts.
+        fn with_texts(answers: Vec<Result<Value, CommandError>>, texts: &[&str]) -> Scripted {
+            Scripted { texts: texts.iter().map(|text| Some((*text).to_owned())).collect(), ..Scripted::new(answers) }
         }
 
         fn ids(&self) -> Vec<String> {
@@ -313,6 +360,11 @@ mod tests {
         fn set_user_settings(&self, _keys: &serde_json::Map<String, Value>) {}
 
         fn set_gesture(&self, _gesture: Option<labcraft_engine::Gesture>) {}
+
+        fn output_texts(&self, run: &str) -> Texts {
+            self.asked_texts.borrow_mut().push(run.to_owned());
+            Texts::ready(self.texts.clone())
+        }
     }
 
     fn going(run: &str) -> Result<Value, CommandError> {
@@ -333,8 +385,11 @@ mod tests {
         assert_eq!(running.follow(&host, 0.4), Heard::Going);
         assert_eq!(running.follow(&host, 0.6), Heard::Going);
         assert_eq!(host.ids().len(), 2);
-        // Asked at 0.7, its answer read at the frame after.
+        // Asked at 0.7, its answer read at the frame after: the run ended, and the texts of its outputs are asked for.
         assert_eq!(running.follow(&host, 0.7), Heard::Going);
+        assert_eq!(running.follow(&host, 0.8), Heard::Going);
+        assert_eq!(host.asked_texts.borrow().as_slice(), ["r1"]);
+        // The outcome comes at the frame after that, once the texts are there.
         assert_eq!(running.follow(&host, 0.8), Heard::Ended(Outcome { said: "Ended in 12 ms".to_owned(), unrecorded: true, ..Outcome::default() }));
     }
 
@@ -348,6 +403,8 @@ mod tests {
         assert_eq!(running.follow(&host, 0.0), Heard::Going);
         assert_eq!(host.ids(), ["run.start", "run.abort"]);
         assert!(!running.stopping());
+        // The run ended here; its texts come at the frame after, as for any run.
+        assert_eq!(running.follow(&host, 0.0), Heard::Going);
         assert_eq!(
             running.follow(&host, 0.0),
             Heard::Ended(Outcome { said: "Stopped in 2.5 s".to_owned(), unrecorded: false, ..Outcome::default() })
@@ -357,14 +414,16 @@ mod tests {
     #[test]
     fn a_run_that_ends_within_the_start_or_fails_says_so() {
         let host = Scripted::new(vec![Ok(json!({ "status": "ok" }))]);
-        assert_eq!(
-            Running::start(&host, "main", 0.0, false, &RunOn::NoSimulation).follow(&host, 0.0),
-            Heard::Ended(Outcome { said: "Ended".to_owned(), unrecorded: true, ..Outcome::default() })
-        );
-        // Refused, it did not run: no trace is not for want of `Record values`.
+        let mut running = Running::start(&host, "main", 0.0, false, &RunOn::NoSimulation);
+        assert_eq!(running.follow(&host, 0.0), Heard::Going, "the report is there, the texts are not");
+        assert_eq!(running.follow(&host, 0.0), Heard::Ended(Outcome { said: "Ended".to_owned(), unrecorded: true, ..Outcome::default() }));
+        // Refused, it did not run: no trace is not for want of `Record values`. A refused run has no id to ask texts of.
         let host = Scripted::new(vec![Ok(json!({ "status": "refused" }))]);
         let refused = Outcome { said: "Not run".to_owned(), unrecorded: false, ..Outcome::default() };
-        assert_eq!(Running::start(&host, "main", 0.0, false, &RunOn::NoSimulation).follow(&host, 0.0), Heard::Ended(refused));
+        let mut running = Running::start(&host, "main", 0.0, false, &RunOn::NoSimulation);
+        assert_eq!(running.follow(&host, 0.0), Heard::Going);
+        assert_eq!(running.follow(&host, 0.0), Heard::Ended(refused));
+        assert!(host.asked_texts.borrow().is_empty());
         // Going, but with no id to follow it or stop it by.
         let host = Scripted::new(vec![Ok(json!({ "status": "running" }))]);
         assert!(
@@ -443,7 +502,8 @@ mod tests {
         assert_eq!(running.follow(&host, 0.3), Heard::Going);
         assert_eq!(running.follow(&host, 0.3), Heard::Going);
         assert_eq!(running.console().rows(), [(Some(0.0), "a")]);
-        // The run ends: both lines, each with its time.
+        // The run ends: both lines, each with its time, once the texts of its outputs are there.
+        assert_eq!(running.follow(&host, 0.6), Heard::Going);
         assert_eq!(running.follow(&host, 0.6), Heard::Going);
         let Heard::Ended(outcome) = running.follow(&host, 0.6) else { panic!("the run ended") };
         assert_eq!(outcome.console.rows(), [(Some(0.0), "a"), (Some(5.0), "b")]);
@@ -456,20 +516,71 @@ mod tests {
     #[test]
     fn each_status_has_its_words() {
         let refused = json!({ "status": "refused", "check": { "diagnostics": [{ "code": "LC2001", "message": "unknown name" }] } });
-        assert_eq!(outcome(&refused, "main"), "Not run: LC2001 unknown name");
-        assert_eq!(outcome(&json!({ "status": "refused" }), "main"), "Not run");
+        assert_eq!(outcome(&refused, "main", &[]), "Not run: LC2001 unknown name");
+        assert_eq!(outcome(&json!({ "status": "refused" }), "main", &[]), "Not run");
         // The error of the function run, not a warning nor an error of another function, though they come first.
         let mixed = json!({ "status": "refused", "check": { "diagnostics": [
             { "severity": "warning", "code": "LC5001", "message": "unused", "function": "main" },
             { "severity": "error", "code": "LC2001", "message": "elsewhere", "function": "other" },
             { "severity": "error", "code": "LC8103", "message": "x has no value", "function": "main" },
         ] } });
-        assert_eq!(outcome(&mixed, "main"), "Not run: LC8103 x has no value");
-        assert_eq!(outcome(&mixed, "third"), "Not run: LC2001 elsewhere");
+        assert_eq!(outcome(&mixed, "main", &[]), "Not run: LC8103 x has no value");
+        assert_eq!(outcome(&mixed, "third", &[]), "Not run: LC2001 elsewhere");
         let fault = json!({ "status": "fault", "fault": { "code": "LC8001", "message": "too many iterations" } });
-        assert_eq!(outcome(&fault, "main"), "Fault: LC8001 too many iterations");
-        assert_eq!(outcome(&json!({ "status": "error", "error": { "message": "no reply" } }), "main"), "Ended with an error: no reply");
+        assert_eq!(outcome(&fault, "main", &[]), "Fault: LC8001 too many iterations");
+        assert_eq!(outcome(&json!({ "status": "error", "error": { "message": "no reply" } }), "main", &[]), "Ended with an error: no reply");
         let outputs = json!({ "status": "ok", "outputs": [{ "name": "y", "value": 3.0 }, { "name": "s", "value": "hi" }] });
-        assert_eq!(outcome(&outputs, "main"), "Ended\ny = 3.0\ns = \"hi\"");
+        // Its outputs, in the texts the session kept for them, which the command line writes too: a `string` output is
+        // a constant of the language, between quotes (cli.md 6.7, spec 5.4).
+        let texts = [Some("3.0".to_owned()), Some("\"hi\"".to_owned())];
+        assert_eq!(outcome(&outputs, "main", &texts), "Ended\ny = 3.0\ns = \"hi\"");
+    }
+
+    /// Review of #493: the panel shows the text of each output that the session kept, the one `labcraft-cli run` writes,
+    /// so that the two agree by construction (cli.md 6.7): an `error` with nothing in it is `none`, a `string` is a
+    /// constant of the language between quotes, and an array has a space after each comma. Where the session keeps none,
+    /// a page that runs nothing gives none (D-22), or the report cut the value whole, the JSON form of the value, as the
+    /// command line shows it too.
+    #[test]
+    fn an_output_shows_the_text_the_engine_kept_for_it() {
+        let report = json!({ "status": "ok", "outputs": [
+            { "name": "err", "type": "error", "value": null },
+            { "name": "s", "type": "string", "value": "hi" },
+            { "name": "names", "type": "[string]", "value": ["a", "b"] },
+        ] });
+        let texts = [Some("none".to_owned()), Some("\"hi\"".to_owned()), Some("[\"a\", \"b\"]".to_owned())];
+        assert_eq!(outcome(&report, "main", &texts), "Ended\nerr = none\ns = \"hi\"\nnames = [\"a\", \"b\"]");
+        // No text kept for an output, or none at all: its JSON form.
+        assert_eq!(outcome(&report, "main", &[]), "Ended\nerr = null\ns = \"hi\"\nnames = [\"a\",\"b\"]");
+        assert_eq!(outcome(&report, "main", &texts[..2]), "Ended\nerr = none\ns = \"hi\"\nnames = [\"a\",\"b\"]");
+        // A value that the report cut whole keeps its JSON form, as the command line shows it (cli.md 6.7).
+        let cut = json!({ "status": "ok", "outputs": [{ "name": "b", "type": "bytes", "value": { "$cut": true } }] });
+        assert_eq!(outcome(&cut, "main", &[Some("…".to_owned())]), "Ended\nb = {\"$cut\":true}");
+        // A line longer than the panel holds is cut, the text of the session or its JSON form.
+        let long = "x".repeat(200);
+        let one = json!({ "status": "ok", "outputs": [{ "name": "s", "type": "string", "value": long }] });
+        let said = outcome(&one, "main", &[Some(long.clone())]);
+        let shown = said.lines().nth(1).unwrap_or_default();
+        assert_eq!(shown.chars().count(), 120);
+        assert!(shown.ends_with('…'));
+    }
+
+    /// Review of #493: the texts are asked of the session with the id of the run when it ends, and the outcome is shown
+    /// at the frame their answer comes, never before: the window never waits on its session (architecture 12.7).
+    #[test]
+    fn the_texts_of_the_outputs_come_at_a_later_frame() {
+        let report = json!({ "status": "ok", "outputs": [{ "name": "err", "type": "error", "value": null }] });
+        let host = Scripted::with_texts(vec![going("r1"), Ok(report)], &["none"]);
+        let mut running = Running::start(&host, "main", 0.0, false, &RunOn::NoSimulation);
+        assert_eq!(running.follow(&host, 0.0), Heard::Going);
+        assert!(host.asked_texts.borrow().is_empty(), "nothing is asked while the run goes");
+        assert_eq!(running.follow(&host, 0.3), Heard::Going);
+        // Its answer: the run ended, and its texts are asked for, with the id of the run.
+        assert_eq!(running.follow(&host, 0.3), Heard::Going);
+        assert_eq!(host.asked_texts.borrow().as_slice(), ["r1"]);
+        assert_eq!(
+            running.follow(&host, 0.3),
+            Heard::Ended(Outcome { said: "Ended\nerr = none".to_owned(), unrecorded: true, ..Outcome::default() })
+        );
     }
 }
